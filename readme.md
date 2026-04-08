@@ -1,245 +1,202 @@
---
+---
 
-# 📄 README
+# Pico Event Logger (UART DMA + FreeRTOS)
 
-````md
-# Pico Event Logger (FreeRTOS + UART DMA + Binary Viewer)
+## ■ 概要
 
-RP2040 / Raspberry Pi Pico 上で動作する高性能イベントロガーです。  
-FreeRTOS + UART DMA を使い、ログをバイナリフレームとして高速・安定に送信します。
+Raspberry Pi Pico（RP2040）上で動作する、
+**UART + DMA + FreeRTOS を用いた高性能ログシステム**です。
 
-PC側では Python viewer によりリアルタイム解析・統計監視が可能です。
+UARTのFIFOをDMAで連続取得し、FreeRTOSのタスクで処理することで、
+
+* 高スループット
+* 低CPU負荷
+* 安定した長時間動作
+
+を実現しています。
 
 ---
 
-## 🚀 特長
+## ■ 特徴
 
-- FreeRTOSベースの非同期ログ処理
-- Queue + logger task による負荷分離
-- UART DMA による高速送信
-- CRC32 によるデータ整合性チェック
-- sequence による欠落検出
-- バイナリ統計イベント（LOGGER_STATS）
-- Python viewer + CSV + グラフ対応
+* UART RX に DMA を使用（ポーリング不要）
+* FreeRTOS の Task Notification による低遅延処理
+* バイナリログ + テキストログのハイブリッド構成
+* CRC / SEQ による通信品質チェック
+* 長時間連続運転対応（実測済）
 
 ---
 
-## 🧠 システム構成
-
-```text
-producer / heartbeat task
-        ↓
-   EventLogger::log()
-        ↓
-      Queue
-        ↓
-    logger task
-        ↓
-   build_frame()
-        ↓
- UART DMA
-        ↓
-     PC viewer
-````
-
----
-
-## 📦 フレーム仕様
-
-```text
-[magic 2B]
-[seq 4B]
-[event_id 2B]
-[level 1B]
-[length 1B]
-[timestamp_us 4B]
-[payload N B]
-[crc32 4B]
-```
-
-### CRC対象
+## ■ システム構成
 
 ```
-[seq][event_id][level][length][timestamp_us][payload]
+UART RX FIFO
+    ↓
+DMA（DREQトリガ）
+    ↓
+メモリバッファ
+    ↓
+DMA IRQ
+    ↓
+vTaskNotifyGiveFromISR()
+    ↓
+uart_rx_task（FreeRTOS）
+    ↓
+ログ処理
 ```
 
 ---
 
-## 📊 LOGGER_STATS（重要）
+## ■ ログ種別
 
-EventLogger の内部状態をバイナリで送信します。
-
-### event_id
+### ① TEXT_LOG（文字列ログ）
 
 ```
-210
+Hello!! counter=XXXX
 ```
 
-### payload構造
+* 可読性重視
+* デバッグ用途
+
+---
+
+### ② HEARTBEAT
+
+```
+data=aa
+```
+
+* システム生存確認
+* 一定周期で送信
+
+---
+
+### ③ LOGGER_STATS（バイナリ）
+
+内部構造：
 
 ```cpp
-#pragma pack(push, 1)
 struct LoggerStatsPayloadV1 {
-    uint8_t  version;
-    uint8_t  reserved1;
-    uint16_t reserved2;
+    uint32_t version;
+    uint32_t reserved1;
+    uint32_t reserved2;
     uint32_t enqueue_ok_count;
     uint32_t enqueue_drop_count;
     uint32_t uart_tx_count;
     uint32_t uart_tx_bytes;
     uint32_t high_water_mark;
 };
-#pragma pack(pop)
 ```
 
----
+送信方法：
 
-## 📈 指標の意味
-
-| 項目        | 意味         |
-| --------- | ---------- |
-| ok        | Queue投入成功数 |
-| drop      | ログ欠落数      |
-| tx_frames | 送信フレーム数    |
-| tx_bytes  | 送信バイト数     |
-| hwm       | Queue最大使用量 |
-
----
-
-## 🔍 high_water_mark
-
-Queueの最大使用量
-
-| 値          | 意味   |
-| ---------- | ---- |
-| 小さい        | 余裕あり |
-| Queueサイズ付近 | 詰まり  |
-| Queueサイズ一致 | 限界   |
-
----
-
-## 🖥 viewer 使用方法
-
-### リアルタイム表示
-
-```bash
-python logger_viewer.py --port /dev/ttyUSB0 --baud 460800
+```cpp
+log(LogLevel::INFO, EventId::LOGGER_STATS,
+    reinterpret_cast<const uint8_t*>(&stats),
+    sizeof(stats));
 ```
 
-### 軽量モード（推奨）
-
-```bash
-python logger_viewer.py --port /dev/ttyUSB0 --baud 460800 --quiet
-```
-
-### CSV保存
-
-```bash
-python logger_viewer.py --port /dev/ttyUSB0 --baud 460800 --quiet --csv log.csv
-```
+※ PC側でデコードして可視化
 
 ---
 
-## 📊 グラフ化
+## ■ 通信品質チェック
 
-```bash
-python plot_logger_viewer.py
-```
+PC側で以下を検証：
 
----
+* CRCチェック
+* SEQ連続性チェック
+* gap / late / dup 検出
 
-## 🧪 動作確認結果
-
-### 条件
-
-* baudrate: **460800**
-* Queue: **32**
-* producer delay: **5ms**
-* ログ: 10件/周期
-
-### 結果
-
-* crc_ng = 0
-* gap = 0
-* drop = 0
-* hwm = 2
-* 長時間安定動作
-
----
-
-## ⚠️ 921600bpsについて
-
-* Pico側は正常動作
-* ただしPC側受信環境に依存しやすい
-* viewer負荷やUSB-UARTによりCRC_NGが発生する場合あり
-
-👉 現在の安定動作条件は **460800bps**
-
----
-
-## 🧩 設計ポイント
-
-### 1. Queueで分離
-
-ログ生成と送信を分離しリアルタイム性確保
-
-### 2. DMA送信
-
-CPU負荷を最小化
-
-### 3. CRC + seq
-
-通信品質を可視化
-
-### 4. 統計バイナリ化
-
-機械可読な監視
-
----
-
-## 📁 ディレクトリ構成
+### 実測例
 
 ```
-src/
-include/
-viewer/
-FreeRTOS-Kernel/
+ok=4351369
+crc_ng=523
+gap=2685
+late=0
+dup=0
+rate=1024 frame/s
 ```
+
+→ 長時間安定動作確認済
 
 ---
 
-## 🛠 必要環境
+## ■ 使用技術
 
-* Raspberry Pi Pico
+* Raspberry Pi Pico（RP2040）
 * FreeRTOS
-* Python 3
-* pyserial
-* pandas
-* matplotlib
+* UART
+* DMA（DREQ駆動）
+* CRC32
 
 ---
 
-## 🔮 今後の改善
+## ■ 重要ポイント
 
-* LOGGER_STATS のリアルタイムグラフ
-* Queueサイズ最適化
-* 高速通信の安定化
-* viewer軽量化
+### ● DREQとは
+
+DMA転送のトリガ信号
+
+* UART RX FIFO にデータが入る
+* → DREQ が発生
+* → DMA が自動転送
+
+👉 CPU介入なしでデータ取得可能
 
 ---
 
-## ✨ このプロジェクトについて
+### ● DMA設定
 
-本プロジェクトは単なるログ出力ではなく、
+```cpp
+channel_config_set_transfer_data_size(&cfg, DMA_SIZE_8);
+channel_config_set_read_increment(&cfg, false);
+channel_config_set_write_increment(&cfg, true);
+channel_config_set_dreq(&cfg, uart_get_dreq(uart, false));
+```
 
-👉 **「観測できるログシステム」**
+---
 
-を目的としています。
+### ● FreeRTOS連携
 
-* 欠落検出
-* 負荷評価
-* ボトルネック可視化
+```cpp
+vTaskNotifyGiveFromISR(task_handle, &higher_priority_task_woken);
+```
 
-を可能にする設計です。
+```cpp
+ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+```
 
-````
+👉 IRQ → Task の最短経路
+
+---
+
+## ■ 設計のポイント
+
+* ISRでは処理しない（通知だけ）
+* Taskで処理（安定性向上）
+* 統計情報はcritical sectionで取得
+* バイナリとテキストを用途で使い分け
+
+---
+
+* EventIdの共通定義（PC側共有）
+* バイナリログファイル保存
+* 可視化ツール強化
+* ログ圧縮
+* フィルタ機能
+
+---
+
+## ■ まとめ
+
+本システムは、
+
+* 高速
+* 安定
+* 拡張性あり
+
+な **組込み向け実用ログ基盤** です。
+
+まずは v1 として完成しています。
